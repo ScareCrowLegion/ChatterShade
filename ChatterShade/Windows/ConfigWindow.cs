@@ -9,8 +9,11 @@ namespace ChatterShade.Windows;
 public class ConfigWindow : Window, IDisposable
 {
     private readonly Configuration configuration;
-
     private readonly Plugin plugin;
+    private readonly Configuration defaultConfiguration = new();
+    private readonly ConfigurationHistory undoHistory = new();
+    private ConfigurationSnapshot? pendingInteractionSnapshot;
+    private string? pendingInteractionDescription;
     private int livePreviewStyle = 0;
     private AppearancePreset? livePreviewPreset;
     private int selectedWorkspace = 0;
@@ -48,8 +51,10 @@ public class ConfigWindow : Window, IDisposable
     }
 
     public void Dispose() 
-    { 
-
+    {
+        undoHistory.Clear();
+        pendingInteractionSnapshot = null;
+        pendingInteractionDescription = null;
     }
 
     public override void PreDraw()
@@ -118,6 +123,22 @@ public class ConfigWindow : Window, IDisposable
               new Vector2(0, 0),
               false,
               ImGuiWindowFlags.AlwaysUseWindowPadding);
+
+        var undoLabel = undoHistory.NextUndoDescription is { } description
+            ? $"Undo: {description}"
+            : "Undo";
+
+        ImGui.BeginDisabled(!undoHistory.CanUndo);
+
+        if (ImGui.Button(undoLabel))
+        {
+            undoHistory.TryUndo(configuration, out _);
+        }
+
+        ImGui.EndDisabled();
+
+        ImGui.Separator();
+        ImGui.Spacing();
 
         // Global enable setting
         if (selectedWorkspace == 0)
@@ -334,8 +355,9 @@ public class ConfigWindow : Window, IDisposable
             var enabled = configuration.Enabled;
             if (ImGui.Checkbox("Enable dialogue colors", ref enabled))
             {
+                var previousState = ConfigurationSnapshot.Capture(configuration);
                 configuration.Enabled = enabled;
-                configuration.Save();
+                CommitUndoableChange(previousState, "Global Dialogue Enablement");
             }
 
             ImGui.Spacing();
@@ -351,20 +373,26 @@ public class ConfigWindow : Window, IDisposable
                 var standardEnabled = configuration.StandardDialogueEnabled;
                 if (ImGui.Checkbox("Customize standard dialogue", ref standardEnabled))
                 {
+                    var previousState = ConfigurationSnapshot.Capture(configuration);
                     configuration.StandardDialogueEnabled = standardEnabled;
-                    configuration.Save();
+                    CommitUndoableChange(previousState, "Standard Dialogue Enablement");
                 }
 
                 var standardMode = (int)configuration.StandardBackgroundMode;
                 ImGui.SetNextItemWidth(ImGui.GetContentRegionAvail().X * 0.62f);
                 if (ImGui.Combo(
-                        "Background mode##Standard",
-                        ref standardMode,
-                        "Original texture\0Solid color\0"))
+                    "Background mode##Standard",
+                     ref standardMode,
+                    "Original texture\0Solid color\0"))
                 {
+                    var previousState = ConfigurationSnapshot.Capture(configuration);
+
                     configuration.StandardBackgroundMode =
                         (DialogueBackgroundMode)standardMode;
-                    configuration.Save();
+
+                    CommitUndoableChange(
+                        previousState,
+                        "Standard Dialogue Background Mode");
                 }
 
                 if (configuration.StandardBackgroundMode == DialogueBackgroundMode.SolidColor)
@@ -376,14 +404,15 @@ public class ConfigWindow : Window, IDisposable
 
                 var textColor = configuration.DialogueTextColor;
                 ImGui.SetNextItemWidth(ImGui.GetContentRegionAvail().X * 0.62f);
-                if (ImGui.ColorEdit4(
-                        "Dialogue text",
-                        ref textColor,
-                        ImGuiColorEditFlags.NoAlpha))
-                {
-                    configuration.DialogueTextColor = textColor;
-                    configuration.Save();
-                }
+                var textColorChanged = ImGui.ColorEdit4(
+                    "Dialogue text",
+                    ref textColor,
+                    ImGuiColorEditFlags.NoAlpha);
+
+                TrackUndoableInteraction(
+                    textColorChanged,
+                    "Standard Dialogue Text Color",
+                    () => configuration.DialogueTextColor = textColor);
 
                 var backgroundTint = configuration.DialogueBackgroundTint;
 
@@ -393,44 +422,53 @@ public class ConfigWindow : Window, IDisposable
                         : "Background tint##StandardBackground";
 
                 ImGui.SetNextItemWidth(ImGui.GetContentRegionAvail().X * 0.62f);
-                if (ImGui.ColorEdit4(
-                        standardBackgroundLabel,
-                        ref backgroundTint,
-                        ImGuiColorEditFlags.NoAlpha))
-                {
-                    configuration.DialogueBackgroundTint = backgroundTint;
-                    configuration.Save();
-                }
+                var backgroundTintChanged = ImGui.ColorEdit4(
+                    standardBackgroundLabel,
+                     ref backgroundTint,
+                     ImGuiColorEditFlags.NoAlpha);
+
+                TrackUndoableInteraction(
+                    backgroundTintChanged,
+                    "Standard Dialogue Background Color",
+                    () => configuration.DialogueBackgroundTint = backgroundTint);
 
                 if (configuration.StandardBackgroundMode == DialogueBackgroundMode.SolidColor)
                 {
                     var opacity = configuration.StandardBackgroundOpacity * 100f;
 
                     ImGui.SetNextItemWidth(ImGui.GetContentRegionAvail().X * 0.62f);
-                    if (ImGui.SliderFloat(
-                            "Background opacity##Standard",
+                    var opacityChanged = ImGui.SliderFloat(
+                        "Background opacity##Standard",
                             ref opacity,
                             0f,
                             100f,
-                            "%.0f%%"))
-                    {
-                        configuration.StandardBackgroundOpacity = opacity / 100f;
-                        configuration.Save();
-                    }
+                            "%.0f%%");
+
+                    TrackUndoableInteraction(
+                        opacityChanged,
+                        "Standard Dialogue Background Opacity",
+                        () => configuration.StandardBackgroundOpacity = opacity / 100f);
                 }
 
                 ImGui.Spacing();
 
                 if (DrawStyledActionButton("Restore Original Appearance##Standard"))
                 {
+                    var previousState = ConfigurationSnapshot.Capture(configuration);
+
                     configuration.StandardDialogueEnabled = false;
-                    configuration.Save();
+
+                    CommitUndoableChange(
+                        previousState,
+                        "Restore Standard Dialogue Appearance");
                 }
 
                 ImGui.SameLine();
 
                 if (DrawStyledActionButton("Use Dark Preset##Standard", true))
                 {
+                    var previousState = ConfigurationSnapshot.Capture(configuration);
+
                     configuration.DialogueTextColor =
                         new Vector4(242f / 255f, 242f / 255f, 242f / 255f, 1f);
 
@@ -443,7 +481,20 @@ public class ConfigWindow : Window, IDisposable
                     configuration.StandardBackgroundOpacity = 1f;
                     configuration.StandardDialogueEnabled = true;
 
-                    configuration.Save();
+                    CommitUndoableChange(previousState, "Apply Standard Dialogue Dark Preset");
+                }
+
+                if (DrawStyledActionButton("Reset to Default##Standard"))
+                {
+                    var previousState = ConfigurationSnapshot.Capture(configuration);
+
+                    configuration.StandardDialogueEnabled = defaultConfiguration.StandardDialogueEnabled;
+                    configuration.StandardBackgroundMode = defaultConfiguration.StandardBackgroundMode;
+                    configuration.StandardBackgroundOpacity = defaultConfiguration.StandardBackgroundOpacity;
+                    configuration.DialogueTextColor = defaultConfiguration.DialogueTextColor;
+                    configuration.DialogueBackgroundTint = defaultConfiguration.DialogueBackgroundTint;
+
+                    CommitUndoableChange(previousState, "Reset Standard Dialogue to Default");
                 }
             }
 
@@ -458,8 +509,13 @@ public class ConfigWindow : Window, IDisposable
                 var darkEnabled = configuration.DarkDialogueEnabled;
                 if (ImGui.Checkbox("Customize dark dialogue", ref darkEnabled))
                 {
+                    var previousState = ConfigurationSnapshot.Capture(configuration);
+
                     configuration.DarkDialogueEnabled = darkEnabled;
-                    configuration.Save();
+
+                    CommitUndoableChange(
+                        previousState,
+                        "Dark Dialogue Enablement");
                 }
 
                 var darkMode = (int)configuration.DarkBackgroundMode;
@@ -469,9 +525,10 @@ public class ConfigWindow : Window, IDisposable
                         ref darkMode,
                         "Original texture\0Solid color\0"))
                 {
+                    var previousState = ConfigurationSnapshot.Capture(configuration);
                     configuration.DarkBackgroundMode =
                         (DialogueBackgroundMode)darkMode;
-                    configuration.Save();
+                    CommitUndoableChange(previousState, "Dark Dialogue Background Mode");
                 }
 
                 if (configuration.DarkBackgroundMode == DialogueBackgroundMode.SolidColor)
@@ -483,14 +540,15 @@ public class ConfigWindow : Window, IDisposable
 
                 var darkTextColor = configuration.DarkDialogueTextColor;
                 ImGui.SetNextItemWidth(ImGui.GetContentRegionAvail().X * 0.62f);
-                if (ImGui.ColorEdit4(
-                        "Dialogue text##Dark",
-                        ref darkTextColor,
-                        ImGuiColorEditFlags.NoAlpha))
-                {
-                    configuration.DarkDialogueTextColor = darkTextColor;
-                    configuration.Save();
-                }
+                var darkTextColorChanged = ImGui.ColorEdit4(
+                    "Dialogue text##Dark",
+                    ref darkTextColor,
+                    ImGuiColorEditFlags.NoAlpha);
+
+                TrackUndoableInteraction(
+                    darkTextColorChanged,
+                    "Dark Dialogue Text Color",
+                    () => configuration.DarkDialogueTextColor = darkTextColor);
 
                 var darkBackgroundTint = configuration.DarkDialogueBackgroundTint;
 
@@ -500,44 +558,50 @@ public class ConfigWindow : Window, IDisposable
                         : "Background tint##DarkBackground";
 
                 ImGui.SetNextItemWidth(ImGui.GetContentRegionAvail().X * 0.62f);
-                if (ImGui.ColorEdit4(
+                var darkBackgroundTintChanged = ImGui.ColorEdit4(
                         darkBackgroundLabel,
                         ref darkBackgroundTint,
-                        ImGuiColorEditFlags.NoAlpha))
-                {
-                    configuration.DarkDialogueBackgroundTint = darkBackgroundTint;
-                    configuration.Save();
-                }
+                        ImGuiColorEditFlags.NoAlpha);
+
+                TrackUndoableInteraction(
+                    darkBackgroundTintChanged,
+                    "Dark Dialogue Background Color",
+                    () => configuration.DarkDialogueBackgroundTint = darkBackgroundTint);
 
                 if (configuration.DarkBackgroundMode == DialogueBackgroundMode.SolidColor)
                 {
                     var opacity = configuration.DarkBackgroundOpacity * 100f;
 
                     ImGui.SetNextItemWidth(ImGui.GetContentRegionAvail().X * 0.62f);
-                    if (ImGui.SliderFloat(
-                            "Background opacity##Dark",
-                            ref opacity,
-                            0f,
-                            100f,
-                            "%.0f%%"))
-                    {
-                        configuration.DarkBackgroundOpacity = opacity / 100f;
-                        configuration.Save();
-                    }
+                    var opacityChanged = ImGui.SliderFloat(
+                        "Background opacity##Dark",
+                        ref opacity,
+                        0f,
+                        100f,
+                        "%.0f%%");
+
+                    TrackUndoableInteraction(
+                        opacityChanged,
+                        "Dark Dialogue Background Opacity",
+                        () => configuration.DarkBackgroundOpacity = opacity / 100f);
                 }
 
                 ImGui.Spacing();
 
                 if (DrawStyledActionButton("Restore Original Appearance##Dark"))
                 {
+                    var previousState = ConfigurationSnapshot.Capture(configuration);
+
                     configuration.DarkDialogueEnabled = false;
-                    configuration.Save();
+                    CommitUndoableChange(previousState, "Restore Dark Dialogue Appearance");
                 }
 
                 ImGui.SameLine();
 
                 if (DrawStyledActionButton("Use Dark Preset##Dark", true))
                 {
+                    var previousState = ConfigurationSnapshot.Capture(configuration);
+
                     configuration.DarkDialogueTextColor =
                         new Vector4(242f / 255f, 242f / 255f, 242f / 255f, 1f);
 
@@ -550,7 +614,20 @@ public class ConfigWindow : Window, IDisposable
                     configuration.DarkBackgroundOpacity = 1f;
                     configuration.DarkDialogueEnabled = true;
 
-                    configuration.Save();
+                    CommitUndoableChange(previousState, "Apply Dark Dialogue Preset");
+                }
+
+                if (DrawStyledActionButton("Reset to Defaults##Dark"))
+                {
+                    var previousState = ConfigurationSnapshot.Capture(configuration);
+
+                    configuration.DarkDialogueEnabled = defaultConfiguration.DarkDialogueEnabled;
+                    configuration.DarkBackgroundMode = defaultConfiguration.DarkBackgroundMode;
+                    configuration.DarkBackgroundOpacity = defaultConfiguration.DarkBackgroundOpacity;
+                    configuration.DarkDialogueTextColor = defaultConfiguration.DarkDialogueTextColor;
+                    configuration.DarkDialogueBackgroundTint = defaultConfiguration.DarkDialogueBackgroundTint;
+
+                    CommitUndoableChange(previousState,"Reset Dark Dialogue to Defaults");
                 }
             }
 
@@ -567,36 +644,53 @@ public class ConfigWindow : Window, IDisposable
                 var npcNameEnabled = configuration.NpcNameColorEnabled;
                 if (ImGui.Checkbox("Customize NPC names", ref npcNameEnabled))
                 {
+                    var previousState = ConfigurationSnapshot.Capture(configuration);
+
                     configuration.NpcNameColorEnabled = npcNameEnabled;
-                    configuration.Save();
+                    CommitUndoableChange(previousState, "NPC Name Customization Enablement");
                 }
 
                 var npcNameColor = configuration.NpcNameColor;
                 ImGui.SetNextItemWidth(ImGui.GetContentRegionAvail().X * 0.62f);
-                if (ImGui.ColorEdit4(
-                        "NPC name color",
-                        ref npcNameColor,
-                        ImGuiColorEditFlags.NoAlpha))
-                {
-                    configuration.NpcNameColor = npcNameColor;
-                    configuration.Save();
-                }
+                var npcNameColorChanged = ImGui.ColorEdit4(
+                    "NPC name color",
+                    ref npcNameColor,
+                    ImGuiColorEditFlags.NoAlpha);
+
+                TrackUndoableInteraction(
+                    npcNameColorChanged,
+                    "NPC name color",
+                    () => configuration.NpcNameColor = npcNameColor);
 
                 ImGui.Spacing();
 
                 if (DrawStyledActionButton("Restore Original Name##NPC"))
                 {
+                    var previousState = ConfigurationSnapshot.Capture(configuration);
+
                     configuration.NpcNameColorEnabled = false;
-                    configuration.Save();
+                    CommitUndoableChange(previousState, "Restore Original NPC Name");
                 }
 
                 ImGui.SameLine();
 
                 if (DrawStyledActionButton("Use White Preset##NPC", true))
                 {
+                    var previousState = ConfigurationSnapshot.Capture(configuration);
+
                     configuration.NpcNameColor = new Vector4(1f, 1f, 1f, 1f);
                     configuration.NpcNameColorEnabled = true;
-                    configuration.Save();
+                    CommitUndoableChange(previousState, "Apply NPC Name White Preset");
+                }
+
+                if (DrawStyledActionButton("Reset to Defaults##NPC"))
+                {
+                    var previousState = ConfigurationSnapshot.Capture(configuration);
+
+                    configuration.NpcNameColorEnabled = defaultConfiguration.NpcNameColorEnabled;
+                    configuration.NpcNameColor = defaultConfiguration.NpcNameColor;
+
+                    CommitUndoableChange(previousState,"Reset NPC Name Customization to Defaults");
                 }
             }
 
@@ -936,8 +1030,21 @@ public class ConfigWindow : Window, IDisposable
 
             if (ImGui.Checkbox("Moveable Config Window", ref movable))
             {
+                var previousState = ConfigurationSnapshot.Capture(configuration);
+
                 configuration.IsConfigWindowMovable = movable;
-                configuration.Save();
+
+                CommitUndoableChange(previousState, "Config Window Movement");
+            }
+
+            if (DrawStyledActionButton("Reset General Settings"))
+            {
+                var previousState = ConfigurationSnapshot.Capture(configuration);
+
+                configuration.Enabled = defaultConfiguration.Enabled;
+                configuration.IsConfigWindowMovable = defaultConfiguration.IsConfigWindowMovable;
+
+                CommitUndoableChange(previousState, "Reset General Settings to Defaults");
             }
 
             ImGui.TextDisabled(
@@ -1262,6 +1369,49 @@ public class ConfigWindow : Window, IDisposable
         return clicked;
     }
 
+    private void CommitUndoableChange(
+        ConfigurationSnapshot previousState,
+        string description)
+    {
+        undoHistory.Record(previousState, configuration, description);
+        configuration.Save();
+    }
+
+    private void TrackUndoableInteraction(
+    bool changed,
+    string description,
+    System.Action applyChange)
+    {
+        if (ImGui.IsItemActivated())
+        {
+            pendingInteractionSnapshot =
+                ConfigurationSnapshot.Capture(configuration);
+
+            pendingInteractionDescription = description;
+        }
+
+        if (changed)
+        {
+            applyChange();
+            configuration.Save();
+        }
+
+        if (ImGui.IsItemDeactivatedAfterEdit())
+        {
+            if (pendingInteractionSnapshot != null &&
+                pendingInteractionDescription != null)
+            {
+                undoHistory.Record(
+                    pendingInteractionSnapshot,
+                    configuration,
+                    pendingInteractionDescription);
+            }
+
+            pendingInteractionSnapshot = null;
+            pendingInteractionDescription = null;
+        }
+    }
+
     private AppearancePreset CreateAppearancePreset(string name)
     {
         return new AppearancePreset
@@ -1290,6 +1440,8 @@ public class ConfigWindow : Window, IDisposable
 
     private void ApplyAppearancePreset(AppearancePreset preset)
     {
+        var previousState = ConfigurationSnapshot.Capture(configuration);
+
         configuration.StandardDialogueEnabled = preset.StandardDialogueEnabled;
         configuration.DarkDialogueEnabled = preset.DarkDialogueEnabled;
 
@@ -1308,7 +1460,7 @@ public class ConfigWindow : Window, IDisposable
         configuration.NpcNameColorEnabled = preset.NpcNameColorEnabled;
         configuration.NpcNameColor = preset.NpcNameColor;
 
-        configuration.Save();
+        CommitUndoableChange(previousState, $"Apply Appearance Preset: {preset.Name}");
     }
 }
 
